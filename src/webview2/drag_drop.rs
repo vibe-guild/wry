@@ -18,7 +18,7 @@ use std::{
 use windows::{
   core::{implement, BOOL},
   Win32::{
-    Foundation::{DRAGDROP_E_INVALIDHWND, HWND, LPARAM, POINT, POINTL},
+    Foundation::{HWND, LPARAM, POINT, POINTL},
     Graphics::Gdi::ScreenToClient,
     System::{
       Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL},
@@ -66,9 +66,36 @@ impl DragDropController {
   #[inline]
   fn inject_in_hwnd(&mut self, hwnd: HWND, handler: Rc<dyn Fn(DragDropEvent) -> bool>) -> bool {
     let drag_drop_target: IDropTarget = DragDropTarget::new(hwnd, handler).into();
-    if unsafe { RevokeDragDrop(hwnd) } != Err(DRAGDROP_E_INVALIDHWND.into())
-      && unsafe { RegisterDragDrop(hwnd, &drag_drop_target) }.is_ok()
-    {
+
+    // Revoke whatever is registered, then register regardless of how the
+    // revoke went. Gating registration on the revoke succeeding — the
+    // previous `RevokeDragDrop(..) != Err(DRAGDROP_E_INVALIDHWND) && ..` —
+    // made external file drops a coin flip on Windows.
+    //
+    // The caller sets `SetAllowExternalDrop(false)` immediately before
+    // constructing this controller, and WebView2 acts on that
+    // asynchronously. So by the time we get here its own drop target may or
+    // may not still be registered:
+    //
+    //   still registered -> revoke succeeds -> we register -> drops work
+    //   already dropped  -> revoke returns DRAGDROP_E_INVALIDHWND
+    //                    -> `&&` short-circuits -> WE NEVER REGISTER
+    //
+    // Nothing retries, so the second case leaves the webview unable to
+    // receive external drops for the life of the process. OLE then walks up
+    // to the top-level window's target instead, which accepts the drag — the
+    // cursor shows "copy" — while the webview never sees a single drag
+    // event. It reads as an application bug, not a lost race.
+    //
+    // Measured on Windows 11 + WebView2 under Tauri: roughly half of all
+    // launches, alternating unpredictably.
+    //
+    // "Nothing was registered here" is not evidence that this is the wrong
+    // window, so it must not decide whether we register. The revoke stays
+    // because `RegisterDragDrop` fails with DRAGDROP_E_ALREADYREGISTERED
+    // while another target is still in place.
+    let _ = unsafe { RevokeDragDrop(hwnd) };
+    if unsafe { RegisterDragDrop(hwnd, &drag_drop_target) }.is_ok() {
       self.drop_targets.push(drag_drop_target);
     }
 
