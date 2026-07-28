@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 mod drag_drop;
+mod drag_drop_inject;
 mod util;
 
 use std::{

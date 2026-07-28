@@ -9,97 +9,38 @@ use crate::DragDropEvent;
 use std::{
   cell::UnsafeCell,
   ffi::OsString,
-  os::{raw::c_void, windows::ffi::OsStringExt},
+  os::windows::ffi::OsStringExt,
   path::PathBuf,
   ptr,
   rc::Rc,
 };
 
 use windows::{
-  core::{implement, BOOL},
+  core::implement,
   Win32::{
-    Foundation::{HWND, LPARAM, POINT, POINTL},
+    Foundation::{HWND, POINT, POINTL},
     Graphics::Gdi::ScreenToClient,
     System::{
       Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL},
-      Ole::{
-        IDropTarget, IDropTarget_Impl, RegisterDragDrop, RevokeDragDrop, CF_HDROP, DROPEFFECT,
-        DROPEFFECT_COPY, DROPEFFECT_NONE,
-      },
+      Ole::{IDropTarget, IDropTarget_Impl, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE},
       SystemServices::MODIFIERKEYS_FLAGS,
     },
-    UI::{
-      Shell::{DragFinish, DragQueryFileW, HDROP},
-      WindowsAndMessaging::EnumChildWindows,
-    },
+    UI::Shell::{DragFinish, DragQueryFileW, HDROP},
   },
 };
 
-#[derive(Default)]
-pub(crate) struct DragDropController {
-  drop_targets: Vec<IDropTarget>,
-}
+/// Registration and its supervision live in `drag_drop_inject` — a
+/// register-once-at-construction strategy is structurally unable to win
+/// against WebView2's asynchronous moves on the same window (see that
+/// module's header). This type remains as the controller handle the webview
+/// stores.
+pub(crate) struct DragDropController;
 
 impl DragDropController {
   #[inline]
   pub(crate) fn new(hwnd: HWND, handler: Box<dyn Fn(DragDropEvent) -> bool>) -> Self {
-    let mut controller = DragDropController::default();
-
-    let handler = Rc::new(handler);
-
-    // Enumerate child windows to find the WebView2 "window" and override!
-    {
-      let mut callback = |hwnd| controller.inject_in_hwnd(hwnd, handler.clone());
-      let mut trait_obj: &mut dyn FnMut(HWND) -> bool = &mut callback;
-      let closure_pointer_pointer: *mut c_void = unsafe { std::mem::transmute(&mut trait_obj) };
-      let lparam = LPARAM(closure_pointer_pointer as _);
-      unsafe extern "system" fn enumerate_callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let closure = &mut *(lparam.0 as *mut c_void as *mut &mut dyn FnMut(HWND) -> bool);
-        closure(hwnd).into()
-      }
-      let _ = unsafe { EnumChildWindows(Some(hwnd), Some(enumerate_callback), lparam) };
-    }
-
-    controller
-  }
-
-  #[inline]
-  fn inject_in_hwnd(&mut self, hwnd: HWND, handler: Rc<dyn Fn(DragDropEvent) -> bool>) -> bool {
-    let drag_drop_target: IDropTarget = DragDropTarget::new(hwnd, handler).into();
-
-    // Revoke whatever is registered, then register regardless of how the
-    // revoke went. Gating registration on the revoke succeeding — the
-    // previous `RevokeDragDrop(..) != Err(DRAGDROP_E_INVALIDHWND) && ..` —
-    // made external file drops a coin flip on Windows.
-    //
-    // The caller sets `SetAllowExternalDrop(false)` immediately before
-    // constructing this controller, and WebView2 acts on that
-    // asynchronously. So by the time we get here its own drop target may or
-    // may not still be registered:
-    //
-    //   still registered -> revoke succeeds -> we register -> drops work
-    //   already dropped  -> revoke returns DRAGDROP_E_INVALIDHWND
-    //                    -> `&&` short-circuits -> WE NEVER REGISTER
-    //
-    // Nothing retries, so the second case leaves the webview unable to
-    // receive external drops for the life of the process. OLE then walks up
-    // to the top-level window's target instead, which accepts the drag — the
-    // cursor shows "copy" — while the webview never sees a single drag
-    // event. It reads as an application bug, not a lost race.
-    //
-    // Measured on Windows 11 + WebView2 under Tauri: roughly half of all
-    // launches, alternating unpredictably.
-    //
-    // "Nothing was registered here" is not evidence that this is the wrong
-    // window, so it must not decide whether we register. The revoke stays
-    // because `RegisterDragDrop` fails with DRAGDROP_E_ALREADYREGISTERED
-    // while another target is still in place.
-    let _ = unsafe { RevokeDragDrop(hwnd) };
-    if unsafe { RegisterDragDrop(hwnd, &drag_drop_target) }.is_ok() {
-      self.drop_targets.push(drag_drop_target);
-    }
-
-    true
+    super::drag_drop_inject::supervise(hwnd, Rc::new(handler));
+    DragDropController
   }
 }
 
