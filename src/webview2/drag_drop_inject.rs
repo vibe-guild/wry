@@ -40,6 +40,23 @@
 
 use std::{ffi::c_void, rc::Rc};
 
+/// DIAGNOSTIC ONLY (this fork, dropped before upstreaming): appends a
+/// timestamped line to `%TEMP%\wry-drag.log`. The failure under
+/// investigation shows a healthy registration that answers drags with
+/// DROPEFFECT_NONE, and only in-process eyes can say which link breaks —
+/// registration, dispatch, or the data object.
+pub(super) fn dlog(msg: &str) {
+  use std::io::Write as _;
+  let ms = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_millis())
+    .unwrap_or(0);
+  let path = std::env::temp_dir().join("wry-drag.log");
+  if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    let _ = writeln!(f, "{ms} {msg}");
+  }
+}
+
 use windows::{
   core::{w, BOOL, PCWSTR},
   Win32::{
@@ -98,9 +115,11 @@ pub(super) fn register_marked(
   let target: IDropTarget = DragDropTarget::new(hwnd, handler).into();
   unsafe {
     let _ = RevokeDragDrop(hwnd);
-    if RegisterDragDrop(hwnd, &target).is_err() {
+    if let Err(e) = RegisterDragDrop(hwnd, &target) {
+      dlog(&format!("register FAILED hwnd={:?} err={e:?}", hwnd.0));
       return None;
     }
+    dlog(&format!("registered hwnd={:?}", hwnd.0));
     // Record what OLE stored, not our own pointer — the comparison must
     // match whatever representation OLE chose.
     let stored = GetPropW(hwnd, OLE_PROP);
@@ -185,7 +204,12 @@ unsafe extern "system" fn supervisor_proc(
     WM_TIMER if wparam.0 == TIMER_ID => {
       let state = unsafe { &mut *(dwrefdata as *mut SupervisorState) };
       state.ticks += 1;
+      let before = state.targets.len();
       repair(hwnd, state);
+      if state.targets.len() != before {
+        dlog(&format!("supervisor tick {} re-registered {} target(s)",
+          state.ticks, state.targets.len() - before));
+      }
       if state.ticks >= TIMER_MAX_TICKS {
         unsafe { teardown(hwnd, dwrefdata) };
       }

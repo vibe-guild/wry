@@ -104,6 +104,7 @@ impl DragDropTarget {
         Some(hdrop)
       }
       Err(_error) => {
+        super::drag_drop_inject::dlog(&format!("GetData(CF_HDROP) FAILED: {_error:?}"));
         #[cfg(feature = "tracing")]
         tracing::warn!(
           "{}",
@@ -138,6 +139,11 @@ impl IDropTarget_Impl for DragDropTarget_Impl {
     let hdrop = unsafe { DragDropTarget::iterate_filenames(pDataObj, |path| paths.push(path)) };
 
     let enter_is_valid = hdrop.is_some();
+    super::drag_drop_inject::dlog(&format!(
+      "DragEnter hwnd={:?} valid={enter_is_valid} paths={}",
+      self.hwnd.0,
+      paths.len()
+    ));
 
     if !enter_is_valid {
       return Ok(());
@@ -172,6 +178,15 @@ impl IDropTarget_Impl for DragDropTarget_Impl {
     pt: &POINTL,
     pdwEffect: *mut DROPEFFECT,
   ) -> windows::core::Result<()> {
+    // Diagnostic: the refusing state answers every DragOver with NONE and
+    // never logs otherwise — one line per drag is enough (guarded by the
+    // effect being NONE while invalid, logged on the first Over only).
+    if !unsafe { *self.enter_is_valid.get() } {
+      super::drag_drop_inject::dlog(&format!(
+        "DragOver hwnd={:?} while enter_is_valid=false -> answering NONE",
+        self.hwnd.0
+      ));
+    }
     if unsafe { *self.enter_is_valid.get() } {
       let mut pt = POINT { x: pt.x, y: pt.y };
       let _ = unsafe { ScreenToClient(self.hwnd, &mut pt) };
@@ -198,6 +213,11 @@ impl IDropTarget_Impl for DragDropTarget_Impl {
     pt: &POINTL,
     _pdwEffect: *mut DROPEFFECT,
   ) -> windows::core::Result<()> {
+    super::drag_drop_inject::dlog(&format!(
+      "Drop hwnd={:?} valid={}",
+      self.hwnd.0,
+      unsafe { *self.enter_is_valid.get() }
+    ));
     if unsafe { *self.enter_is_valid.get() } {
       let mut pt = POINT { x: pt.x, y: pt.y };
       let _ = unsafe { ScreenToClient(self.hwnd, &mut pt) };
