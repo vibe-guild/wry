@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-License-Identifier: MIT
 
-mod drag_drop;
-mod drag_drop_inject;
+mod drag_drop_web;
 mod util;
 
 use std::{
@@ -27,7 +26,6 @@ use windows::{
   },
 };
 
-use self::drag_drop::DragDropController;
 use super::Theme;
 use crate::{
   custom_protocol_workaround, proxy::ProxyConfig, Error, MemoryUsageLevel, NewWindowFeatures,
@@ -62,10 +60,6 @@ pub(crate) struct InnerWebView {
   pub controller: ICoreWebView2Controller,
   pub webview: ICoreWebView2,
   pub env: ICoreWebView2Environment,
-  // Store FileDropController in here to make sure it gets dropped when
-  // the webview gets dropped, otherwise we'll have a memory leak
-  #[allow(dead_code)]
-  drag_drop_controller: Option<DragDropController>,
 }
 
 impl Drop for InnerWebView {
@@ -148,15 +142,13 @@ impl InnerWebView {
       is_child,
     )?;
 
-    let drag_drop_controller = drop_handler.map(|handler| {
-      // Disable file drops, so our handler can capture it
-      unsafe {
-        let _ = controller
-          .cast::<ICoreWebView2Controller4>()
-          .and_then(|c| c.SetAllowExternalDrop(false));
-      }
-      DragDropController::new(hwnd, handler)
-    });
+    // AllowExternalDrop stays at its default (true): Chromium receives
+    // every external drag natively, and drag_drop_web reports the DOM
+    // events + file paths to the handler. See that module for why the OLE
+    // interception this replaced could not be made reliable.
+    if let Some(handler) = drop_handler {
+      unsafe { drag_drop_web::attach(&webview, handler)? };
+    }
 
     let w = Self {
       id,
@@ -166,7 +158,6 @@ impl InnerWebView {
       is_child,
       webview,
       env,
-      drag_drop_controller,
     };
 
     if is_child {
@@ -886,6 +877,10 @@ impl InnerWebView {
         r#"Object.defineProperty(window, 'ipc', { value: Object.freeze({ postMessage: s=> window.chrome.webview.postMessage(s) }) });"#,
       ),
     )?;
+    Self::add_script_to_execute_on_document_created(
+      webview,
+      String::from(drag_drop_web::INIT_SCRIPT),
+    )?;
 
     let ipc_handler = attributes.ipc_handler.take();
     webview.add_WebMessageReceived(
@@ -905,6 +900,11 @@ impl InnerWebView {
           args.TryGetWebMessageAsString(&mut js)?;
           take_pwstr(js)
         };
+
+        // drag_drop_web's messages ride the same channel; they are not ipc.
+        if js.starts_with(drag_drop_web::MESSAGE_PREFIX) {
+          return Ok(());
+        }
 
         #[cfg(feature = "tracing")]
         let _span = tracing::info_span!(parent: None, "wry::ipc::handle").entered();
