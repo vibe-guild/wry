@@ -74,6 +74,9 @@ pub enum Error {
   #[cfg(any(target_os = "macos", target_os = "ios"))]
   #[error("data store is currently opened")]
   DataStoreInUse,
+  #[cfg(any(target_os = "macos", target_os = "ios"))]
+  #[error("the webview has no URL: no navigation has been committed yet")]
+  MissingUrl,
   #[cfg(target_os = "android")]
   #[error("Activity not found")]
   ActivityNotFound,

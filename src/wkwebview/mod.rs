@@ -1035,8 +1035,10 @@ r#"Object.defineProperty(window, 'ipc', {
 
   pub fn focus(&self) -> Result<()> {
     #[cfg(target_os = "macos")]
-    {
-      let window = self.webview.window().unwrap();
+    // A webview no longer in a window (mid-close race) has nothing to
+    // focus — a no-op, never an unwrap panic; `focus_parent` below
+    // already treats it that way.
+    if let Some(window) = self.webview.window() {
       window.makeFirstResponder(Some(&self.webview));
     }
     Ok(())
@@ -1346,8 +1348,12 @@ r#"Object.defineProperty(window, 'ipc', {
 }
 
 pub fn url_from_webview(webview: &WKWebView) -> Result<String> {
-  let url_obj = unsafe { webview.URL().unwrap() };
-  let absolute_url = unsafe { url_obj.absoluteString().unwrap() };
+  // WKWebView.URL is nil until a navigation exists (a just-created view
+  // whose load hasn't started, or one whose only navigation was denied by
+  // the policy handler). Hosts poll `url()`; an unwrap here runs on the
+  // main thread and takes the whole process down, so nil is an Err.
+  let url_obj = unsafe { webview.URL() }.ok_or(Error::MissingUrl)?;
+  let absolute_url = unsafe { url_obj.absoluteString() }.ok_or(Error::MissingUrl)?;
 
   let bytes = {
     let bytes: *const c_char = absolute_url.UTF8String();
